@@ -339,19 +339,26 @@ public class RustInputMethodService extends InputMethodService {
     // Called from Rust
     public void onTextTranscribed(String text) {
         mainHandler.post(() -> {
-            InputConnection ic = getCurrentInputConnection();
-            if (ic != null) {
-                String committed = text + " ";
-                ic.commitText(committed, 1);
+            // In streaming mode the Rust worker calls this with an empty
+            // string at end-of-utterance just to drive the post-utterance
+            // cleanup below (audio-focus abandon, switch-back, UI reset).
+            // The actual transcription has already been committed
+            // incrementally via onPartialText, so skip the commit here.
+            if (!text.isEmpty()) {
+                InputConnection ic = getCurrentInputConnection();
+                if (ic != null) {
+                    String committed = text + " ";
+                    ic.commitText(committed, 1);
 
-                if (!pendingSwitchBack && new File(getFilesDir(), "select_transcription").exists()) {
-                    android.view.inputmethod.ExtractedText et = ic.getExtractedText(
-                        new android.view.inputmethod.ExtractedTextRequest(), 0);
-                    if (et != null) {
-                        int end = et.selectionStart;
-                        int start = end - committed.length();
-                        if (start >= 0) {
-                            ic.setSelection(start, end);
+                    if (!pendingSwitchBack && new File(getFilesDir(), "select_transcription").exists()) {
+                        android.view.inputmethod.ExtractedText et = ic.getExtractedText(
+                            new android.view.inputmethod.ExtractedTextRequest(), 0);
+                        if (et != null) {
+                            int end = et.selectionStart;
+                            int start = end - committed.length();
+                            if (start >= 0) {
+                                ic.setSelection(start, end);
+                            }
                         }
                     }
                 }
@@ -365,6 +372,21 @@ public class RustInputMethodService extends InputMethodService {
             if (pendingSwitchBack) {
                 pendingSwitchBack = false;
                 switchToPreviousInputMethod();
+            }
+        });
+    }
+
+    // Called from Rust during streaming dictation. Each call delivers a
+    // batch of newly-transcribed words (already de-duplicated against
+    // earlier chunks via word-level timestamps on the Rust side). We just
+    // commit them to the active input connection with a trailing space so
+    // successive partials read as space-separated words.
+    public void onPartialText(String text) {
+        mainHandler.post(() -> {
+            if (text == null || text.isEmpty()) return;
+            InputConnection ic = getCurrentInputConnection();
+            if (ic != null) {
+                ic.commitText(text + " ", 1);
             }
         });
     }
