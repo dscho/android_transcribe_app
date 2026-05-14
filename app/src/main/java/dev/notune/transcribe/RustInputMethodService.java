@@ -2,6 +2,8 @@ package dev.notune.transcribe;
 
 import android.inputmethodservice.InputMethodService;
 import android.view.View;
+import android.view.Window;
+import android.view.WindowManager;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
@@ -256,6 +258,7 @@ public class RustInputMethodService extends InputMethodService {
 
     private void updateRecordButtonUI(boolean recording) {
         isRecording = recording;
+        setKeepScreenOn(recording);
         if (recording) {
             micIcon.setColorFilter(0xFFF44336); // Red
             statusView.setText("Listening...");
@@ -264,6 +267,24 @@ public class RustInputMethodService extends InputMethodService {
             micIcon.setColorFilter(0xFF2196F3); // Blue
             statusView.setText("Processing...");
             hintView.setText("Tap to Record");
+        }
+    }
+
+    /**
+     * Apply FLAG_KEEP_SCREEN_ON to the IME's underlying window so the device
+     * does not sleep mid-utterance. InputMethodService.getWindow() returns
+     * the Dialog hosting the IME view; its Window is the one that carries
+     * window-manager flags.
+     */
+    private void setKeepScreenOn(boolean keep) {
+        android.app.Dialog dialog = getWindow();
+        if (dialog == null) return;
+        Window window = dialog.getWindow();
+        if (window == null) return;
+        if (keep) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         }
     }
 

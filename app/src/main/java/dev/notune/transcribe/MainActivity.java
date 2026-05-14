@@ -13,6 +13,7 @@ import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.util.Log;
 import android.view.View;
+import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.TextView;
 import android.widget.LinearLayout;
@@ -231,6 +232,7 @@ public class MainActivity extends Activity {
             return;
         }
         isTesting = true;
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         recognitionTestButton.setText(R.string.btn_recognition_test_stop);
         recognitionTestStatus.setText("Starting...");
     }
@@ -243,6 +245,7 @@ public class MainActivity extends Activity {
 
     private void finishRecognitionTest() {
         isTesting = false;
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         recognitionTestButton.setText(R.string.btn_recognition_test_start);
         if (testRecognizer != null) {
             try { testRecognizer.destroy(); } catch (Throwable ignored) {}
