@@ -30,4 +30,10 @@
 
     <string name="setting_pause_audio">Pause audio</string>
     <string name="setting_pause_audio_desc">Pause audio while recording</string>
+
+    <string name="section_recognition_test">RecognitionService Test</string>
+    <string name="desc_recognition_test">Drive the offline RecognitionService through Android\'s SpeechRecognizer API to verify the framework path end-to-end.</string>
+    <string name="btn_recognition_test_start">Test RecognitionService</string>
+    <string name="btn_recognition_test_stop">Stop test</string>
+    <string name="recognition_test_idle">Idle.</string>
 </resources>

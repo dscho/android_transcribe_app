@@ -1,12 +1,16 @@
 package dev.notune.transcribe;
 
 import android.app.Activity;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
+import android.speech.RecognitionListener;
+import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
 import android.util.Log;
 import android.view.View;
 import android.widget.Button;
@@ -15,6 +19,7 @@ import android.widget.LinearLayout;
 import android.widget.Switch;
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
 
 public class MainActivity extends Activity {
     private static final String TAG = "MainActivity";
@@ -34,6 +39,10 @@ public class MainActivity extends Activity {
     private Button grantButton;
     private View permsCard;
     private Button startSubsButton;
+    private Button recognitionTestButton;
+    private TextView recognitionTestStatus;
+    private SpeechRecognizer testRecognizer;
+    private boolean isTesting = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -56,6 +65,16 @@ public class MainActivity extends Activity {
         startSubsButton.setOnClickListener(v -> {
             Intent intent = new Intent(this, LiveSubtitleActivity.class);
             startActivity(intent);
+        });
+
+        recognitionTestButton = findViewById(R.id.btn_recognition_test);
+        recognitionTestStatus = findViewById(R.id.text_recognition_test_status);
+        recognitionTestButton.setOnClickListener(v -> {
+            if (isTesting) {
+                stopRecognitionTest();
+            } else {
+                startRecognitionTest();
+            }
         });
 
         Switch autoRecordSwitch = findViewById(R.id.switch_auto_record);
@@ -146,6 +165,114 @@ public class MainActivity extends Activity {
                 startSubsButton.setEnabled(true);
             }
         });
+    }
+
+    private void startRecognitionTest() {
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            recognitionTestStatus.setText("Grant microphone permission first.");
+            return;
+        }
+        if (testRecognizer != null) {
+            try { testRecognizer.destroy(); } catch (Throwable ignored) {}
+            testRecognizer = null;
+        }
+        ComponentName comp = new ComponentName(
+            getPackageName(),
+            "dev.notune.transcribe.OfflineRecognitionService");
+        try {
+            testRecognizer = SpeechRecognizer.createSpeechRecognizer(this, comp);
+        } catch (Throwable t) {
+            recognitionTestStatus.setText("createSpeechRecognizer failed: " + t.getMessage());
+            return;
+        }
+        testRecognizer.setRecognitionListener(new RecognitionListener() {
+            @Override public void onReadyForSpeech(Bundle params) {
+                recognitionTestStatus.setText("Ready for speech (speak now).");
+            }
+            @Override public void onBeginningOfSpeech() {
+                recognitionTestStatus.setText("Beginning of speech.");
+            }
+            @Override public void onRmsChanged(float rmsdB) {}
+            @Override public void onBufferReceived(byte[] buffer) {}
+            @Override public void onEndOfSpeech() {
+                recognitionTestStatus.setText("End of speech. Processing...");
+            }
+            @Override public void onError(int error) {
+                recognitionTestStatus.setText("Error: " + errorToString(error));
+                finishRecognitionTest();
+            }
+            @Override public void onResults(Bundle results) {
+                ArrayList<String> matches = results.getStringArrayList(
+                    SpeechRecognizer.RESULTS_RECOGNITION);
+                String text = (matches != null && !matches.isEmpty())
+                    ? matches.get(0) : "(empty)";
+                recognitionTestStatus.setText("Final: " + text);
+                finishRecognitionTest();
+            }
+            @Override public void onPartialResults(Bundle partialResults) {
+                ArrayList<String> matches = partialResults.getStringArrayList(
+                    SpeechRecognizer.RESULTS_RECOGNITION);
+                String text = (matches != null && !matches.isEmpty())
+                    ? matches.get(0) : "";
+                recognitionTestStatus.setText("Partial: " + text);
+            }
+            @Override public void onEvent(int eventType, Bundle params) {}
+        });
+        Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                      RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+        try {
+            testRecognizer.startListening(intent);
+        } catch (Throwable t) {
+            recognitionTestStatus.setText("startListening failed: " + t.getMessage());
+            finishRecognitionTest();
+            return;
+        }
+        isTesting = true;
+        recognitionTestButton.setText(R.string.btn_recognition_test_stop);
+        recognitionTestStatus.setText("Starting...");
+    }
+
+    private void stopRecognitionTest() {
+        if (testRecognizer != null) {
+            try { testRecognizer.stopListening(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void finishRecognitionTest() {
+        isTesting = false;
+        recognitionTestButton.setText(R.string.btn_recognition_test_start);
+        if (testRecognizer != null) {
+            try { testRecognizer.destroy(); } catch (Throwable ignored) {}
+            testRecognizer = null;
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        if (testRecognizer != null) {
+            try { testRecognizer.destroy(); } catch (Throwable ignored) {}
+            testRecognizer = null;
+        }
+    }
+
+    private static String errorToString(int code) {
+        switch (code) {
+            case SpeechRecognizer.ERROR_AUDIO: return "AUDIO";
+            case SpeechRecognizer.ERROR_CLIENT: return "CLIENT";
+            case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS:
+                return "INSUFFICIENT_PERMISSIONS";
+            case SpeechRecognizer.ERROR_NETWORK: return "NETWORK";
+            case SpeechRecognizer.ERROR_NETWORK_TIMEOUT: return "NETWORK_TIMEOUT";
+            case SpeechRecognizer.ERROR_NO_MATCH: return "NO_MATCH";
+            case SpeechRecognizer.ERROR_RECOGNIZER_BUSY: return "RECOGNIZER_BUSY";
+            case SpeechRecognizer.ERROR_SERVER: return "SERVER";
+            case SpeechRecognizer.ERROR_SPEECH_TIMEOUT: return "SPEECH_TIMEOUT";
+            default: return "code " + code;
+        }
     }
 
     private native void initNative(MainActivity activity);

@@ -78,6 +78,24 @@
             android:foregroundServiceType="mediaProjection"
             android:exported="false" />
 
+        <!-- RecognitionService entry point (for Samsung Keyboard and other
+             system-level voice-typing pickers that bind to
+             android.speech.RecognitionService rather than launching
+             RecognizerIntent activities). -->
+        <service
+            android:name=".OfflineRecognitionService"
+            android:label="Offline Voice Input"
+            android:permission="android.permission.RECORD_AUDIO"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.speech.RecognitionService" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <meta-data
+                android:name="android.speech"
+                android:resource="@xml/recognition_service" />
+        </service>
+
         <!-- IME Service -->
         <service
             android:name=".RustInputMethodService"
