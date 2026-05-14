@@ -49,12 +49,16 @@
         </activity>
 
 
-        <!-- Transcribe shared audio file -->
+        <!-- Transcribe shared audio file. No `android:launchMode` is set so
+             the activity launches into the caller's task by default. That
+             way finish() returns the user to whoever shared the audio (e.g.
+             a chat app or a file manager) rather than to our launcher
+             activity, which is what `singleTask` + our taskAffinity used to
+             cause. -->
         <activity
             android:name=".TranscribeFileActivity"
             android:exported="true"
             android:excludeFromRecents="true"
-            android:launchMode="singleTask"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 
             <!-- Handle "Share" from other apps -->
