@@ -53,6 +53,29 @@ public class RustInputMethodService extends InputMethodService {
     private Runnable spaceRepeatRunnable;
     private final AudioFocusPauser audioPauser = new AudioFocusPauser();
     private boolean pauseAudioActive = false;
+    /**
+     * Generation counter for in-flight streaming callbacks. Incremented when
+     * a recording starts, is cancelled, or the IME window is hidden. Each
+     * mainHandler.post lambda captures the value at post time; if it changes
+     * before the lambda runs, the lambda bails out so a late callback from
+     * a cancelled session cannot corrupt a freshly attached InputConnection.
+     */
+    private volatile int streamGeneration = 0;
+    /**
+     * Whether we currently have non-empty composing text on the active
+     * InputConnection. Set via setComposingText with each streaming
+     * hypothesis update; used to decide whether to add a trailing space on
+     * end-of-utterance (a recording that ended on silence has no composing
+     * text and should not splat a leading space into the field).
+     */
+    private boolean composingActive = false;
+    /**
+     * Length of the last composing-text hypothesis we set, in characters.
+     * Used by the select_transcription feature to compute the bounds of
+     * the just-finalised utterance so it can be selected for one-tap
+     * deletion.
+     */
+    private int lastComposingLen = 0;
 
     @Override
     public void onCreate() {
@@ -203,6 +226,9 @@ public class RustInputMethodService extends InputMethodService {
                     }
                     updateRecordButtonUI(false);
                 } else {
+                    streamGeneration++;
+                    composingActive = false;
+                    lastComposingLen = 0;
                     if (isPauseAudioEnabled()) {
                         audioPauser.request(this);
                         pauseAudioActive = true;
@@ -228,6 +254,9 @@ public class RustInputMethodService extends InputMethodService {
         if (!isRecording && new File(getFilesDir(), "auto_record").exists()) {
             if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
                     == PackageManager.PERMISSION_GRANTED) {
+                streamGeneration++;
+                composingActive = false;
+                lastComposingLen = 0;
                 if (isPauseAudioEnabled()) {
                     audioPauser.request(this);
                     pauseAudioActive = true;
@@ -242,6 +271,7 @@ public class RustInputMethodService extends InputMethodService {
     public void onWindowHidden() {
         super.onWindowHidden();
         if (isRecording) {
+            streamGeneration++;
             try {
                 cancelRecording();
             } catch (Throwable t) {
@@ -359,14 +389,13 @@ public class RustInputMethodService extends InputMethodService {
 
     // Called from Rust
     public void onTextTranscribed(String text) {
+        final int gen = streamGeneration;
         mainHandler.post(() -> {
-            // In streaming mode the Rust worker calls this with an empty
-            // string at end-of-utterance just to drive the post-utterance
-            // cleanup below (audio-focus abandon, switch-back, UI reset).
-            // The actual transcription has already been committed
-            // incrementally via onPartialText, so skip the commit here.
+            if (gen != streamGeneration) return;
+            InputConnection ic = getCurrentInputConnection();
             if (!text.isEmpty()) {
-                InputConnection ic = getCurrentInputConnection();
+                // Batch (non-streaming) mode: a single final transcript
+                // arrives here and is committed in one shot.
                 if (ic != null) {
                     String committed = text + " ";
                     ic.commitText(committed, 1);
@@ -383,6 +412,39 @@ public class RustInputMethodService extends InputMethodService {
                         }
                     }
                 }
+            } else {
+                // Streaming end-of-utterance: promote the composing
+                // hypothesis (if any) to committed text and append a
+                // trailing space so the next utterance reads as a separate
+                // word. If no composing was active (e.g. recording ended
+                // on silence), suppress the trailing space to avoid
+                // splatting a stray space into the field. If the
+                // select_transcription preference is set, also select the
+                // just-finalised text so it can be deleted with one tap.
+                if (ic != null && composingActive) {
+                    int hypothesisLen = lastComposingLen;
+                    ic.beginBatchEdit();
+                    try {
+                        ic.finishComposingText();
+                        ic.commitText(" ", 1);
+                        if (!pendingSwitchBack
+                                && new File(getFilesDir(), "select_transcription").exists()) {
+                            android.view.inputmethod.ExtractedText et = ic.getExtractedText(
+                                new android.view.inputmethod.ExtractedTextRequest(), 0);
+                            if (et != null) {
+                                int end = et.selectionStart;
+                                int start = end - (hypothesisLen + 1);
+                                if (start >= 0) {
+                                    ic.setSelection(start, end);
+                                }
+                            }
+                        }
+                    } finally {
+                        ic.endBatchEdit();
+                    }
+                }
+                composingActive = false;
+                lastComposingLen = 0;
             }
             if (pauseAudioActive) {
                 audioPauser.abandon(this);
@@ -397,20 +459,31 @@ public class RustInputMethodService extends InputMethodService {
         });
     }
 
-    // Called from Rust during streaming dictation. Each call delivers a
-    // batch of newly-transcribed words (already de-duplicated against
-    // earlier chunks via word-level timestamps on the Rust side). We just
-    // commit them to the active input connection with a trailing space so
-    // successive partials read as space-separated words.
+    /**
+     * Streaming hypothesis update from the Rust worker. {@code text} is the
+     * current best transcription of the entire utterance-so-far (the worker
+     * re-transcribes the full accumulated audio per chunk, so each call
+     * supersedes the previous one). Render it as composing text via
+     * {@link InputConnection#setComposingText} so it can be replaced
+     * wholesale by the next update without ever committing intermediate
+     * (potentially wrong) state to the field. End-of-utterance arrives via
+     * {@link #onTextTranscribed} with an empty string, which finalises the
+     * composing text.
+     */
     public void onPartialText(String text) {
+        final int gen = streamGeneration;
+        final String hypothesis = text == null ? "" : text;
+        if (hypothesis.isEmpty()) return;
         mainHandler.post(() -> {
-            if (text == null || text.isEmpty()) return;
+            if (gen != streamGeneration) return;
             InputConnection ic = getCurrentInputConnection();
-            if (ic != null) {
-                ic.commitText(text + " ", 1);
-            }
+            if (ic == null) return;
+            ic.setComposingText(hypothesis, 1);
+            composingActive = true;
+            lastComposingLen = hypothesis.length();
         });
     }
+
     public void onAudioLevel(float level) { }
 
     private boolean isPauseAudioEnabled() {

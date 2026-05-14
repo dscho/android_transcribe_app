@@ -5,7 +5,6 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crossbeam_channel::{Receiver, Sender};
 use jni::objects::{GlobalRef, JObject};
 use jni::JNIEnv;
-use transcribe_rs::engines::parakeet::{ParakeetInferenceParams, TimestampGranularity};
 use transcribe_rs::TranscriptionEngine;
 
 use crate::engine;
@@ -14,24 +13,30 @@ pub struct SendStream(#[allow(dead_code)] pub cpal::Stream);
 unsafe impl Send for SendStream {}
 unsafe impl Sync for SendStream {}
 
-/// Trigger transcription every 2 s of new audio (matches subtitle.rs default).
+/// Re-transcribe the full accumulated audio every 2 s of new audio. The
+/// worker reads `audio_buffer` directly and runs the model on the entire
+/// utterance-so-far, replacing the previously-displayed hypothesis with
+/// the latest one. No stable/tail split: the model has consistent
+/// acoustic context across re-transcriptions, so words near the end of
+/// speech do not get dropped when later context arrives. CPU cost scales
+/// linearly with utterance length; on a flagship phone with int8
+/// Parakeet this is comfortably real-time for typical dictation lengths.
+/// The Java side renders each update via `setComposingText`, finalising
+/// on end-of-utterance with `finishComposingText` + trailing space.
 const UPDATE_INTERVAL_SAMPLES: u64 = 32_000;
-/// Keep the trailing 3 s of audio as context across chunks so word boundaries
-/// straddling an update boundary still get correct acoustic context on the
-/// next pass. The dedup logic uses word timestamps to avoid emitting them
-/// twice.
-const CONTEXT_KEEP_SAMPLES: usize = 48_000;
 
 enum WorkerMsg {
-    Chunk(Vec<f32>, f64),
+    ProcessNow,
     EndOfUtterance,
 }
 
 pub struct StreamState {
     worker_tx: Sender<WorkerMsg>,
     active: Arc<AtomicBool>,
-    total_samples: Arc<Mutex<u64>>,
-    last_process_sample: Arc<Mutex<u64>>,
+    /// Number of samples we'd already poked the worker about. The input
+    /// callback signals `ProcessNow` whenever the shared `audio_buffer` has
+    /// grown by another `UPDATE_INTERVAL_SAMPLES` past this value.
+    samples_signalled: Arc<Mutex<usize>>,
 }
 
 pub struct VoiceSessionState {
@@ -144,21 +149,20 @@ pub fn start_recording(mut env: JNIEnv, state: &mut VoiceSessionState, streaming
     let stream_state_for_session = if streaming {
         let (tx, rx) = crossbeam_channel::unbounded();
         let active = Arc::new(AtomicBool::new(true));
-        let total_samples = Arc::new(Mutex::new(0u64));
-        let last_process_sample = Arc::new(Mutex::new(0u64));
+        let samples_signalled = Arc::new(Mutex::new(0usize));
 
         let jvm_w = state.jvm.clone();
         let target_ref_w = state.target_ref.clone();
         let active_w = active.clone();
+        let audio_buffer_w = state.audio_buffer.clone();
         std::thread::spawn(move || {
-            run_streaming_worker(jvm_w, target_ref_w, active_w, rx);
+            run_streaming_worker(jvm_w, target_ref_w, active_w, audio_buffer_w, rx);
         });
 
         Some(StreamState {
             worker_tx: tx,
             active,
-            total_samples,
-            last_process_sample,
+            samples_signalled,
         })
     } else {
         None
@@ -168,19 +172,17 @@ pub fn start_recording(mut env: JNIEnv, state: &mut VoiceSessionState, streaming
     let jvm = state.jvm.clone();
     let target_ref = state.target_ref.clone();
     let last_sent = state.last_level_sent.clone();
-    let stream_state_cb = stream_state_for_session.as_ref().map(|ss| {
-        (
-            ss.worker_tx.clone(),
-            ss.total_samples.clone(),
-            ss.last_process_sample.clone(),
-        )
-    });
+    let stream_state_cb = stream_state_for_session
+        .as_ref()
+        .map(|ss| (ss.worker_tx.clone(), ss.samples_signalled.clone()));
 
     let stream = device.build_input_stream(
         &config,
         move |data: &[f32], _: &_| {
             let mut buf = buffer_clone.lock().unwrap();
             buf.extend_from_slice(data);
+            let buf_len = buf.len();
+            drop(buf);
 
             // RMS level (mic indicator)
             let mut sum = 0.0f32;
@@ -201,24 +203,14 @@ pub fn start_recording(mut env: JNIEnv, state: &mut VoiceSessionState, streaming
             drop(last);
 
             // Streaming-mode dispatch: every UPDATE_INTERVAL_SAMPLES of new
-            // audio, snapshot the rolling buffer (which includes
-            // CONTEXT_KEEP_SAMPLES of overlap from the previous chunk) and
-            // hand it to the worker for transcription.
-            if let Some((tx, total_samples_arc, last_proc_arc)) = &stream_state_cb {
-                let mut total = total_samples_arc.lock().unwrap();
-                *total += data.len() as u64;
-                let mut last_proc = last_proc_arc.lock().unwrap();
-                if *total >= *last_proc + UPDATE_INTERVAL_SAMPLES {
-                    let buffer_len = buf.len();
-                    let start_time = (*total as f64 - buffer_len as f64) / 16000.0;
-                    let chunk: Vec<f32> = buf.clone();
-                    let _ = tx.send(WorkerMsg::Chunk(chunk, start_time));
-                    *last_proc = *total;
-                    if buffer_len > CONTEXT_KEEP_SAMPLES {
-                        let keep_idx = buffer_len - CONTEXT_KEEP_SAMPLES;
-                        let new_buf = buf[keep_idx..].to_vec();
-                        *buf = new_buf;
-                    }
+            // audio, poke the worker to re-transcribe the full accumulated
+            // buffer. The worker reads the buffer directly and coalesces
+            // queued ProcessNow messages so a slow worker doesn't pile up.
+            if let Some((tx, samples_signalled_arc)) = &stream_state_cb {
+                let mut samples_signalled = samples_signalled_arc.lock().unwrap();
+                if buf_len >= *samples_signalled + UPDATE_INTERVAL_SAMPLES as usize {
+                    let _ = tx.send(WorkerMsg::ProcessNow);
+                    *samples_signalled = buf_len;
                 }
             }
         },
@@ -253,6 +245,7 @@ fn run_streaming_worker(
     jvm: Arc<jni::JavaVM>,
     target_ref: GlobalRef,
     active: Arc<AtomicBool>,
+    audio_buffer: Arc<Mutex<Vec<f32>>>,
     rx: Receiver<WorkerMsg>,
 ) {
     let mut env = match jvm.attach_current_thread() {
@@ -277,70 +270,68 @@ fn run_streaming_worker(
         None => return,
     };
 
-    let mut last_committed_end = 0.0f64;
+    let mut last_emitted: String = String::new();
 
-    while let Ok(msg) = rx.recv() {
-        match msg {
-            WorkerMsg::Chunk(samples, start_time) => {
-                if !active.load(Ordering::Acquire) {
-                    continue;
-                }
+    loop {
+        let first = match rx.recv() {
+            Ok(m) => m,
+            Err(_) => break,
+        };
 
-                let params = ParakeetInferenceParams {
-                    timestamp_granularity: TimestampGranularity::Word,
-                };
+        // Coalesce any queued messages: a slow transcription run may have
+        // accumulated several ProcessNow pokes (and possibly an EOU) in the
+        // channel. Process the latest buffer state once, then break out if
+        // EOU was seen.
+        let mut should_process = matches!(first, WorkerMsg::ProcessNow);
+        let mut is_eou = matches!(first, WorkerMsg::EndOfUtterance);
+        while let Ok(extra) = rx.try_recv() {
+            match extra {
+                WorkerMsg::ProcessNow => should_process = true,
+                WorkerMsg::EndOfUtterance => is_eou = true,
+            }
+        }
+        if is_eou {
+            // EOU also triggers a final re-transcribe of whatever audio is
+            // currently in the buffer, capturing any speech recorded after
+            // the last ProcessNow poke.
+            should_process = true;
+        }
+
+        if should_process && active.load(Ordering::Acquire) {
+            let samples = audio_buffer.lock().unwrap().clone();
+            if !samples.is_empty() {
                 let res = {
                     let mut eng = engine_arc.lock().unwrap();
-                    eng.transcribe_samples(samples, Some(params))
+                    eng.transcribe_samples(samples, None)
                 };
-
-                let r = match res {
-                    Ok(r) => r,
-                    Err(e) => {
-                        log::warn!("Streaming chunk transcription error: {}", e);
-                        continue;
-                    }
-                };
-
-                let mut new_text = String::new();
-                let mut max_end_in_chunk = last_committed_end;
-
-                if let Some(segments) = r.segments {
-                    for seg in segments {
-                        let abs_start = start_time + seg.start as f64;
-                        let abs_end = start_time + seg.end as f64;
-                        // Only emit words whose start is at or beyond what
-                        // we've already committed (with a 50 ms tolerance
-                        // for float jitter).
-                        if abs_start >= last_committed_end - 0.05 {
-                            if !new_text.is_empty() {
-                                new_text.push(' ');
-                            }
-                            new_text.push_str(&seg.text);
-                            if abs_end > max_end_in_chunk {
-                                max_end_in_chunk = abs_end;
-                            }
+                match res {
+                    Ok(r) => {
+                        let text = r.text.trim().to_string();
+                        if !text.is_empty()
+                            && text != last_emitted
+                            && active.load(Ordering::Acquire)
+                        {
+                            last_emitted = text.clone();
+                            notify_partial(&mut env, obj, &text);
                         }
                     }
+                    Err(e) => {
+                        log::warn!("Streaming transcription error: {}", e);
+                    }
                 }
+            }
+        }
 
-                let trimmed = new_text.trim();
-                if !trimmed.is_empty() && active.load(Ordering::Acquire) {
-                    last_committed_end = max_end_in_chunk;
-                    notify_partial(&mut env, obj, trimmed);
-                }
+        if is_eou {
+            if active.load(Ordering::Acquire) {
+                notify_status(&mut env, obj, "Ready");
+                // Empty-text "finalize" call: the Java handler treats this
+                // as end-of-streaming, promoting whatever composing text is
+                // still on screen to committed text and adding a trailing
+                // space.
+                notify_text(&mut env, obj, "");
             }
-            WorkerMsg::EndOfUtterance => {
-                if active.load(Ordering::Acquire) {
-                    notify_status(&mut env, obj, "Ready");
-                    // Empty-text "finalize" call: the Java handler skips the
-                    // actual commit when text is empty but still runs the
-                    // post-utterance cleanup (audio focus, switch-back, UI
-                    // reset).
-                    notify_text(&mut env, obj, "");
-                }
-                break;
-            }
+            break;
         }
     }
 }
@@ -349,15 +340,10 @@ pub fn stop_recording(mut env: JNIEnv, state: &mut VoiceSessionState) {
     state.stream = None;
 
     if let Some(stream_state) = state.stream_state.take() {
-        // Streaming mode: flush remaining audio (anything since the last
-        // 2 s trigger) and signal end of utterance.
-        let buffer = state.audio_buffer.lock().unwrap().clone();
-        let total = *stream_state.total_samples.lock().unwrap();
-        let last_proc = *stream_state.last_process_sample.lock().unwrap();
-        if !buffer.is_empty() && total > last_proc {
-            let start_time = (total as f64 - buffer.len() as f64) / 16000.0;
-            let _ = stream_state.worker_tx.send(WorkerMsg::Chunk(buffer, start_time));
-        }
+        // Streaming mode: signal end-of-utterance. The worker will do one
+        // final transcribe of the current audio buffer (capturing any
+        // audio recorded after the last ProcessNow poke) and then emit the
+        // EOU marker.
         let _ = stream_state.worker_tx.send(WorkerMsg::EndOfUtterance);
         // Drop tx; worker exits after EndOfUtterance is processed.
 

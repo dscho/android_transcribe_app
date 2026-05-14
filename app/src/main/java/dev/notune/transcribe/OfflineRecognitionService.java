@@ -38,14 +38,13 @@ public class OfflineRecognitionService extends RecognitionService {
     private volatile boolean wantsPartials;
     private volatile boolean inited;
     /**
-     * Cumulative transcript built from incremental {@code onPartialText}
-     * batches. Used both as the source for {@code partialResults(...)}
-     * (so callers see the full text-so-far on every partial, not just the
-     * newest words) and as a fallback final result when streaming-mode
-     * end-of-utterance arrives as {@code onTextTranscribed("")}.
-     * Guarded by {@code synchronized (this)}.
+     * Latest streaming hypothesis published by the Rust worker. Each chunk
+     * delivers the model's best transcription of the entire utterance-so-far
+     * (the worker re-transcribes the full accumulated audio per chunk), so
+     * this string is always the cumulative current transcript - no
+     * accumulator needed. Guarded by {@code synchronized (this)}.
      */
-    private final StringBuilder accumulator = new StringBuilder();
+    private String lastHypothesis = "";
 
     @Override
     public void onCreate() {
@@ -86,7 +85,7 @@ public class OfflineRecognitionService extends RecognitionService {
         }
 
         synchronized (this) {
-            accumulator.setLength(0);
+            lastHypothesis = "";
         }
         activeCallback = listener;
         wantsPartials = recognizerIntent != null
@@ -149,28 +148,24 @@ public class OfflineRecognitionService extends RecognitionService {
     }
 
     /**
-     * Called from the Rust streaming worker with each incremental batch of
-     * newly-transcribed words (already de-duplicated against earlier chunks
-     * via word-level timestamps on the Rust side). Append to the running
-     * accumulator and republish the cumulative transcript as a partial.
+     * Called from the Rust streaming worker each time a new transcription
+     * pass over the full accumulated audio completes. {@code text} is the
+     * model's current best hypothesis for the entire utterance-so-far and
+     * supersedes any previous one. Forwarded as a partialResults bundle to
+     * the SpeechRecognizer caller and remembered so the EOU
+     * onTextTranscribed("") call can deliver it as the final result.
      */
     public void onPartialText(String text) {
-        if (text == null || text.isEmpty()) return;
-        Callback cb = activeCallback;
-        if (cb == null || !wantsPartials) return;
-
-        String snapshot;
+        if (text == null) text = "";
         synchronized (this) {
-            if (accumulator.length() > 0) {
-                accumulator.append(' ');
-            }
-            accumulator.append(text);
-            snapshot = accumulator.toString();
+            lastHypothesis = text;
         }
+        Callback cb = activeCallback;
+        if (cb == null || !wantsPartials || text.isEmpty()) return;
 
         Bundle b = new Bundle();
         ArrayList<CharSequence> results = new ArrayList<>();
-        results.add(snapshot);
+        results.add(text);
         b.putCharSequenceArrayList(SpeechRecognizer.RESULTS_RECOGNITION, results);
         try {
             cb.partialResults(b);
@@ -182,8 +177,9 @@ public class OfflineRecognitionService extends RecognitionService {
      * Called from the Rust worker as the terminal callback for each
      * recognition session. In non-streaming mode {@code text} is the full
      * transcript. In streaming mode the worker emits an empty string at
-     * end-of-utterance after delivering the words via {@link #onPartialText};
-     * in that case the accumulator holds the full transcript.
+     * end-of-utterance after delivering the final hypothesis via
+     * {@link #onPartialText}; in that case the final transcript is the
+     * latest hypothesis we received.
      */
     public void onTextTranscribed(String text) {
         Callback cb = activeCallback;
@@ -195,7 +191,7 @@ public class OfflineRecognitionService extends RecognitionService {
             finalText = text;
         } else {
             synchronized (this) {
-                finalText = accumulator.toString();
+                finalText = lastHypothesis;
             }
         }
 
